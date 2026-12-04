@@ -217,6 +217,9 @@ class GoogleConnectModal extends Modal {
 const TASK_RE = /^(\s*)-\s*\[([^\]]+)\]\s+(.*)$/;
 const TASK_LINE_RE = /^(\s*[-*+]\s+\[)([^\]]+)(\]\s+)(.*)$/;
 const SCHED_RE = /(⏳\s*)(\d{4}-\d{2}-\d{2})/;
+const DUE_RE = /(📅\s*)(\d{4}-\d{2}-\d{2})/;
+const CALENDAR_RECOMMENDED_MINUTES = 30;
+const CALENDAR_MIN_MINUTES = 5;
 const META_RE = /[🔁⏳➕📅🛫❌🆔🔺⏬⏫🔼🔽]/;
 const WIKILINK_RE = /\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/g;
 const MD_LINK_RE = /\[([^\]]*)\]\(([^)]+)\)/g;
@@ -269,6 +272,7 @@ function parseMarkdown(path, text) {
       status: match[2],
       body: match[3],
       scheduled: sched ? sched[2] : null,
+      due: (match[3].match(DUE_RE) || [])[2] || null,
       children: [],
       key: `${path}:${index + 1}`,
     };
@@ -290,8 +294,28 @@ function iterNodes(roots) {
   return found;
 }
 
-function buildDesired(nodes, today) {
-  const desired = {};
+function taskTagSet(value) {
+  return String(value || "")
+    .split(/[,\s]+/)
+    .map((tag) => tag.trim().replace(/^#/, "").toLowerCase())
+    .filter(Boolean);
+}
+
+function bodyHasTag(body, tags) {
+  if (!tags.length) return false;
+  const found = new Set();
+  const pattern = /(^|\s)#([^\s#]+)/g;
+  let match;
+  while ((match = pattern.exec(body))) found.add(match[2].toLowerCase());
+  return tags.some((tag) => found.has(tag));
+}
+
+function recommendedTaskMinutes() {
+  return 2;
+}
+
+function buildDesired(nodes, today, options) {
+  const tags = taskTagSet(options.taskTags);
   const parentOf = new Map();
   const indexParents = (node, parent) => {
     if (parent) parentOf.set(node.key, parent);
@@ -299,99 +323,65 @@ function buildDesired(nodes, today) {
   };
   nodes.forEach((root) => indexParents(root, null));
 
-  const openChildren = (node) => node.children.filter((child) => isOpenAction(child.status));
-  const openDescendants = (node) => {
-    const found = [];
-    const pending = openChildren(node);
-    while (pending.length) {
-      const child = pending.shift();
-      found.push(child);
-      pending.push(...openChildren(child));
-    }
-    return found;
+  const matches = (node) => {
+    if (!isOpenAction(node.status)) return false;
+    if (options.syncHighest && node.body.includes("🔺")) return true;
+    if (options.syncScheduled && node.scheduled === today) return true;
+    if (options.syncDue && node.due === today) return true;
+    if (options.syncTags && bodyHasTag(node.body, tags)) return true;
+    return false;
   };
-  const isHighest = (node) => node.body.includes("🔺");
-  const qualifies = (node) => isOpenAction(node.status) && (isHighest(node) || node.scheduled === today);
-  const highestAncestor = (node) => {
+
+  const included = new Set();
+  const all = iterNodes(nodes);
+  for (const node of all) {
+    if (!matches(node)) continue;
+    included.add(node.key);
+    if (options.includeChildren) {
+      const pending = [...node.children];
+      while (pending.length) {
+        const child = pending.shift();
+        if (!isOpenAction(child.status)) continue;
+        included.add(child.key);
+        pending.push(...child.children);
+      }
+    }
+    if (options.includeParents) {
+      let current = parentOf.get(node.key);
+      const seen = new Set();
+      while (current && !seen.has(current.key)) {
+        seen.add(current.key);
+        if (!isOpenAction(current.status)) break;
+        included.add(current.key);
+        current = parentOf.get(current.key);
+      }
+    }
+  }
+
+  const desired = {};
+  for (const node of all) {
+    if (!included.has(node.key)) continue;
+    let top = node;
     let current = parentOf.get(node.key);
     const seen = new Set();
-    while (current && !seen.has(current.key)) {
+    while (current && !seen.has(current.key) && included.has(current.key)) {
       seen.add(current.key);
-      if (isOpenAction(current.status) && isHighest(current)) return current;
+      top = current;
       current = parentOf.get(current.key);
     }
-    return null;
-  };
-
-  const primaries = iterNodes(nodes).filter((node) => qualifies(node) && (isHighest(node) || !highestAncestor(node)));
-  const trees = new Map();
-  const claimed = new Set();
-  for (const node of primaries) {
-    if (!isHighest(node)) continue;
-    const kids = openChildren(node);
-    if (!kids.length) continue;
-    const descendants = openDescendants(node);
-    trees.set(node.key, { root: node, children: descendants });
-    claimed.add(node.key);
-    descendants.forEach((child) => claimed.add(child.key));
-  }
-
-  const rollup = new Map();
-  for (const node of primaries) {
-    if (claimed.has(node.key)) continue;
-    const parent = parentOf.get(node.key);
-    if (parent && isOpenAction(parent.status) && !openChildren(node).length) {
-      if (!rollup.has(parent.key)) rollup.set(parent.key, []);
-      rollup.get(parent.key).push(node);
-      claimed.add(node.key);
-    } else {
-      trees.set(node.key, { root: node, children: [] });
-      claimed.add(node.key);
-    }
-  }
-
-  for (const [parentKey, leaves] of rollup) {
-    const parent = parentOf.get(leaves[0].key);
-    if (!parent) continue;
-    const existing = trees.get(parentKey);
-    if (existing) {
-      const seen = new Set(existing.children.map((child) => child.key));
-      leaves.forEach((leaf) => {
-        if (!seen.has(leaf.key)) existing.children.push(leaf);
-      });
-    } else {
-      trees.set(parentKey, { root: parent, children: leaves.slice() });
-    }
-  }
-
-  for (const { root, children } of trees.values()) {
-    const key = `ot:${today}:${root.key}`;
-    const childItems = children.map((child) => ({
-      kind: "otc",
-      key: `ot:${today}:${child.key}`,
-      title: cleanTitle(child.body).slice(0, 200),
-      notes: projectName(child.path),
-      due: null,
-      parentKey: key,
-      path: child.path,
-      line: child.line,
-      expectStatus: null,
-    }));
+    const parentKey = top.key === node.key ? null : `ot:${today}:${top.key}`;
+    const key = `ot:${today}:${node.key}`;
     desired[key] = {
-      kind: "ot",
+      kind: parentKey ? "otc" : "ot",
       key,
-      title: cleanTitle(root.body).slice(0, 200),
-      notes: projectName(root.path),
+      title: cleanTitle(node.body).slice(0, 200),
+      notes: projectName(node.path),
       due: null,
-      parentKey: null,
-      path: root.path,
-      line: root.line,
+      parentKey,
+      path: node.path,
+      line: node.line,
       expectStatus: null,
-      children: childItems,
     };
-    childItems.forEach((child) => {
-      desired[child.key] = child;
-    });
   }
   return desired;
 }
@@ -735,8 +725,18 @@ module.exports = class GoogleSyncPlugin extends Plugin {
         googleClient: null,
         eventsByDay: {},
         timezone: "",
-        calendarMinutes: 30,
-        taskMinutes: 5,
+        calendarMinutes: CALENDAR_RECOMMENDED_MINUTES,
+        taskMinutes: 2,
+        taskList: "Today",
+        taskFolders: "",
+        syncHighest: true,
+        syncScheduled: false,
+        syncDue: false,
+        syncTags: false,
+        taskTags: "",
+        includeParents: true,
+        includeChildren: true,
+        lastTaskCount: 0,
         pastDays: 7,
         futureDays: 28,
       },
@@ -762,7 +762,7 @@ module.exports = class GoogleSyncPlugin extends Plugin {
     this.addCommand({
       id: "sync-google-tasks",
       name: "Sync Google Tasks",
-      callback: () => this.enqueue(() => this.syncTasks()),
+      callback: () => this.enqueue(() => this.syncTasks(true)),
     });
     this.addCommand({
       id: "reconnect-google",
@@ -775,7 +775,7 @@ module.exports = class GoogleSyncPlugin extends Plugin {
     this.startup = window.setTimeout(() => {
       this.enqueue(async () => {
         await this.pullCalendar();
-        await this.syncTasks();
+        await this.syncTasks(true);
       });
     }, 3000);
     this.register(() => window.clearTimeout(this.startup));
@@ -802,11 +802,44 @@ module.exports = class GoogleSyncPlugin extends Plugin {
     return this.settings.timezone || Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
   }
 
+  flag(key, fallback) {
+    return this.settings[key] === undefined ? fallback : Boolean(this.settings[key]);
+  }
+
+  taskSelection() {
+    return {
+      syncHighest: this.flag("syncHighest", true),
+      syncScheduled: this.flag("syncScheduled", false),
+      syncDue: this.flag("syncDue", false),
+      syncTags: this.flag("syncTags", false),
+      taskTags: this.settings.taskTags || "",
+      includeParents: this.flag("includeParents", true),
+      includeChildren: this.flag("includeChildren", true),
+    };
+  }
+
+  taskIntervalMinutes() {
+    const recommended = recommendedTaskMinutes();
+    const chosen = Number(this.settings.taskMinutes) || recommended;
+    return Math.max(recommended, chosen);
+  }
+
+  calendarIntervalMinutes() {
+    const chosen = Number(this.settings.calendarMinutes) || CALENDAR_RECOMMENDED_MINUTES;
+    return Math.max(CALENDAR_MIN_MINUTES, chosen);
+  }
+
+  millisUntilTaskSync() {
+    const gap = this.taskIntervalMinutes() * 60 * 1000;
+    if (!this.lastTaskSync) return 1500;
+    return Math.max(1500, this.lastTaskSync + gap - Date.now());
+  }
+
   restartTimers() {
     if (this.eventTimer) window.clearInterval(this.eventTimer);
     if (this.taskTimer) window.clearInterval(this.taskTimer);
-    const calendarMinutes = Math.max(1, Number(this.settings.calendarMinutes) || 30);
-    const taskMinutes = Math.max(1, Number(this.settings.taskMinutes) || 5);
+    const calendarMinutes = this.calendarIntervalMinutes();
+    const taskMinutes = this.taskIntervalMinutes();
     this.eventTimer = window.setInterval(() => this.enqueue(() => this.pullCalendar()), calendarMinutes * 60 * 1000);
     this.taskTimer = window.setInterval(() => this.enqueue(() => this.syncTasks()), taskMinutes * 60 * 1000);
   }
@@ -841,38 +874,22 @@ module.exports = class GoogleSyncPlugin extends Plugin {
       }
       return;
     }
-    if (spec.tasks) {
-      const list = spec.list || "Today";
-      const from = spec.from || "the folders in this block";
-      el.createEl("p", { text: `Syncs today’s tasks from ${from} to Google Tasks “${list}”.` });
-      return;
-    }
-    el.createEl("p", { text: "Set calendar: day, calendar: week, or tasks: today." });
+    el.createEl("p", { text: "Set calendar: day or calendar: week." });
   }
 
-  async onVaultChange(file) {
+  taskFolders() {
+    return String(this.settings.taskFolders || "")
+      .split(",")
+      .map(cleanFolder)
+      .filter(Boolean);
+  }
+
+  onVaultChange(file) {
     if (!(file instanceof TFile) || file.extension !== "md") return;
-    const blocks = await this.taskBlocks();
-    const folders = blocks.flatMap((block) => block.folders);
-    if (!fileInFolders(file.path, folders) && !specsIn(await this.app.vault.cachedRead(file)).length) return;
+    const folders = this.taskFolders();
+    if (folders.length && !fileInFolders(file.path, folders)) return;
     if (this.changeTimer) window.clearTimeout(this.changeTimer);
-    this.changeTimer = window.setTimeout(() => this.enqueue(() => this.syncTasks()), 1500);
-  }
-
-  async taskBlocks() {
-    const blocks = [];
-    for (const file of this.app.vault.getMarkdownFiles()) {
-      const text = await this.app.vault.cachedRead(file);
-      for (const spec of specsIn(text)) {
-        if (String(spec.tasks || "").toLowerCase() !== "today") continue;
-        const folders = String(spec.from || "")
-          .split(",")
-          .map(cleanFolder)
-          .filter(Boolean);
-        if (folders.length) blocks.push({ list: spec.list || "Today", folders });
-      }
-    }
-    return blocks;
+    this.changeTimer = window.setTimeout(() => this.enqueue(() => this.syncTasks()), this.millisUntilTaskSync());
   }
 
   reconnect(onDone) {
@@ -917,42 +934,45 @@ module.exports = class GoogleSyncPlugin extends Plugin {
     return found;
   }
 
-  async listTasks(listId) {
+  async listTasks(listId, updatedMin) {
+    const since = updatedMin ? `&updatedMin=${encodeURIComponent(updatedMin)}` : "";
     return listAll(
-      `https://tasks.googleapis.com/tasks/v1/lists/${encodeURIComponent(listId)}/tasks?showCompleted=true&showHidden=true&maxResults=100`
+      `https://tasks.googleapis.com/tasks/v1/lists/${encodeURIComponent(listId)}/tasks?showCompleted=true&showHidden=true&maxResults=100${since}`
     );
   }
 
-  async syncTasks() {
+  async ensureListId(title) {
+    const cached = this.state.lists && this.state.lists[title];
+    if (cached && Object.keys(this.state.lists).length === 1) return cached;
+    const list = await this.listByTitle(title);
+    this.state.lists = { [title]: list.id };
+    return list.id;
+  }
+
+  async syncTasks(force) {
     try {
+      if (!force && this.lastTaskSync && Date.now() - this.lastTaskSync < this.taskIntervalMinutes() * 60 * 1000) return;
       if (!this.app.plugins.plugins["obsidian-tasks-plugin"]) throw new Error("The Tasks plugin is required.");
+      const selection = this.taskSelection();
+      if (!selection.syncHighest && !selection.syncScheduled && !selection.syncDue && !selection.syncTags) return;
       clockZone = this.zone();
-      const blocks = await this.taskBlocks();
-      if (!blocks.length) return;
-      const byList = new Map();
-      for (const block of blocks) {
-        if (!byList.has(block.list)) byList.set(block.list, new Set());
-        block.folders.forEach((folder) => byList.get(block.list).add(folder));
+      const title = this.settings.taskList || "Today";
+      const listId = await this.ensureListId(title);
+      const folders = this.taskFolders();
+      const nodes = [];
+      for (const file of this.app.vault.getMarkdownFiles()) {
+        if (folders.length && !fileInFolders(file.path, folders)) continue;
+        nodes.push(...parseMarkdown(file.path, await this.app.vault.read(file)));
       }
       const today = londonToday();
-      const desired = {};
-      this.state.lists = {};
-      for (const [title, folders] of byList) {
-        const list = await this.listByTitle(title);
-        this.state.lists[title] = list.id;
-        const nodes = [];
-        const folderList = [...folders];
-        for (const file of this.app.vault.getMarkdownFiles()) {
-          if (!fileInFolders(file.path, folderList)) continue;
-          nodes.push(...parseMarkdown(file.path, await this.app.vault.read(file)));
-        }
-        Object.assign(desired, prefixDesired(buildDesired(nodes, today), title));
-      }
+      const desired = prefixDesired(buildDesired(nodes, today, selection), title);
+      this.settings.lastTaskCount = Object.keys(desired).length;
+      const started = new Date().toISOString();
+      this.lastTaskSync = Date.now();
+      const known = this.state.tasks && Object.keys(this.state.tasks).length;
+      const changed = known ? await this.listTasks(listId, this.settings.tasksUpdatedMin || "") : [];
       const byId = new Map();
-      for (const listId of new Set(Object.values(this.state.lists))) {
-        const tasks = await this.listTasks(listId);
-        tasks.forEach((task) => byId.set(task.id, task));
-      }
+      changed.forEach((task) => byId.set(task.id, task));
 
       for (const [key, meta] of Object.entries({ ...this.state.tasks })) {
         if (!this.state.tasks[key]) continue;
@@ -981,7 +1001,9 @@ module.exports = class GoogleSyncPlugin extends Plugin {
         await this.deleteGoogleTask(meta.listId, meta.googleId);
         delete this.state.tasks[key];
       }
+      this.settings.tasksUpdatedMin = started;
       await this.saveData(this.state);
+      this.restartTimers();
     } catch (err) {
       this.fail(err);
     }
@@ -1082,6 +1104,18 @@ class GoogleSyncSettingTab extends PluginSettingTab {
     this.plugin = plugin;
   }
 
+  addFlag(name, desc, key, fallback) {
+    new Setting(this.containerEl)
+      .setName(name)
+      .setDesc(desc)
+      .addToggle((toggle) =>
+        toggle.setValue(this.plugin.flag(key, fallback)).onChange(async (value) => {
+          this.plugin.settings[key] = value;
+          await this.plugin.saveData(this.plugin.settings);
+        })
+      );
+  }
+
   rememberClient(patch) {
     this.plugin.settings.googleClient = Object.assign(
       { client_id: "", client_secret: "", token_uri: TOKEN_URI },
@@ -1135,21 +1169,55 @@ class GoogleSyncSettingTab extends PluginSettingTab {
         })
       );
     new Setting(containerEl)
-      .setName("Calendar pull")
-      .setDesc("Minutes between Google Calendar pulls.")
+      .setName("Task list")
+      .setDesc("Existing Google Tasks list that receives the selected tasks.")
       .addText((text) =>
-        text.setValue(String(this.plugin.settings.calendarMinutes || 30)).onChange(async (value) => {
-          this.plugin.settings.calendarMinutes = Number(value) || 30;
+        text.setValue(this.plugin.settings.taskList || "Today").onChange(async (value) => {
+          this.plugin.settings.taskList = value.trim() || "Today";
+          await this.plugin.saveData(this.plugin.settings);
+        })
+      );
+    new Setting(containerEl)
+      .setName("Task folders")
+      .setDesc("Comma-separated vault folders to read. Blank reads the whole vault.")
+      .addText((text) =>
+        text.setPlaceholder("projects/active").setValue(this.plugin.settings.taskFolders || "").onChange(async (value) => {
+          this.plugin.settings.taskFolders = value.trim();
+          await this.plugin.saveData(this.plugin.settings);
+        })
+      );
+    this.addFlag("Highest priority", "Include open tasks marked 🔺. This is the default.", "syncHighest", true);
+    this.addFlag("Scheduled today", "Include open tasks whose ⏳ date is today.", "syncScheduled", false);
+    this.addFlag("Due today", "Include open tasks whose 📅 date is today.", "syncDue", false);
+    this.addFlag("Tags", "Include open tasks that carry one of the tags below.", "syncTags", false);
+    new Setting(containerEl)
+      .setName("Task tags")
+      .setDesc("Comma-separated tags, with or without #. Used when Tags is on.")
+      .addText((text) =>
+        text.setPlaceholder("work, home").setValue(this.plugin.settings.taskTags || "").onChange(async (value) => {
+          this.plugin.settings.taskTags = value.trim();
+          await this.plugin.saveData(this.plugin.settings);
+        })
+      );
+    this.addFlag("Include parent tasks", "Also sync open ancestors of a selected task.", "includeParents", true);
+    this.addFlag("Include child tasks", "Also sync open descendants of a selected task.", "includeChildren", true);
+    new Setting(containerEl)
+      .setName("Calendar pull")
+      .setDesc(`Minutes between pulls. ${CALENDAR_RECOMMENDED_MINUTES} is the recommended interval. Google Calendar allows 600 requests a minute per user, and values under ${CALENDAR_MIN_MINUTES} are raised to ${CALENDAR_MIN_MINUTES}.`)
+      .addText((text) =>
+        text.setValue(String(this.plugin.settings.calendarMinutes || CALENDAR_RECOMMENDED_MINUTES)).onChange(async (value) => {
+          this.plugin.settings.calendarMinutes = Number(value) || CALENDAR_RECOMMENDED_MINUTES;
           await this.plugin.saveData(this.plugin.settings);
           this.plugin.restartTimers();
         })
       );
+    const taskFloor = recommendedTaskMinutes();
     new Setting(containerEl)
       .setName("Task sync")
-      .setDesc("Minutes between Google Tasks syncs.")
+      .setDesc(`Minutes between syncs. A quiet sync is one Google query for tasks that changed, not one query per task. ${taskFloor} minutes is about 700 queries a day, inside the free limit of 50,000. A smaller number still waits ${this.plugin.taskIntervalMinutes()} minutes.`)
       .addText((text) =>
-        text.setValue(String(this.plugin.settings.taskMinutes || 5)).onChange(async (value) => {
-          this.plugin.settings.taskMinutes = Number(value) || 5;
+        text.setValue(String(this.plugin.settings.taskMinutes || taskFloor)).onChange(async (value) => {
+          this.plugin.settings.taskMinutes = Number(value) || taskFloor;
           await this.plugin.saveData(this.plugin.settings);
           this.plugin.restartTimers();
         })

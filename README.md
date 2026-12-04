@@ -1,8 +1,8 @@
 # Google Sync
 
-Google Sync is an Obsidian plugin. A `google-sync` block in a periodic note says what that note shows and what gets synced. Task lines stay in [Obsidian Tasks](https://github.com/obsidian-tasks-group/obsidian-tasks) syntax. The plugin reads those lines and talks to Google Calendar and Google Tasks. It runs on the desktop and on iPad.
+Google Sync is an Obsidian plugin. A `google-sync` block in a periodic note shows that note’s calendar. Which tasks to sync is chosen in settings. Task lines stay in [Obsidian Tasks](https://github.com/obsidian-tasks-group/obsidian-tasks) syntax. The plugin reads those lines and talks to Google Calendar and Google Tasks. It runs on the desktop and on iPad.
 
-Calendar is pulled every 30 minutes. Tasks sync every 5 minutes, and again shortly after a note in a synced folder changes. Nothing is written back to Google Calendar. Google Task lists are not created; the block names a list that already exists.
+Calendar is pulled every 30 minutes. Which tasks are synced, and how often, is chosen in settings. Nothing is written back to Google Calendar, and the plugin does not create a Google Task list.
 
 ## Requirements
 
@@ -76,25 +76,32 @@ That renders Monday through Sunday of that ISO week. A `calendar: week` block in
 
 Events are shown as Tasks location lines: a checked, non-clickable `l` checkbox, the time, the title, and a meeting link when Google has one. The link is labelled Zoom, Teams, or Meet. The pull covers 7 days back and 28 days ahead, which is enough for the open daily and weekly notes. **Pull Google Calendar** runs a pull immediately.
 
-### Tasks
+## Tasks
 
-````markdown
-```google-sync
-tasks: today
-from: projects/active
-list: Today
-```
-````
+Task sync is configured in **Settings → Google Sync**, not in a block. The plugin reads Tasks lines from the vault and sends the selected ones to an existing Google Tasks list. The default list name is **Today**.
 
-`from` is a vault folder. Several folders are separated by commas. `list` is the title of an existing Google Tasks list. It defaults to `Today`.
+A task is selected when it is an open Tasks action and it matches at least one enabled rule:
 
-The block does not copy the tasks into the periodic note. It tells the plugin which notes supply today’s tasks, and which Google list receives them. In reading view the block shows that sentence.
+| Rule | Default | Matches |
+| --- | --- | --- |
+| Highest priority | On | `🔺` |
+| Scheduled today | Off | `⏳` date is today |
+| Due today | Off | `📅` date is today |
+| Tags | Off | One of the tags typed in the setting |
 
-A task is included when it is an open Tasks action and either it carries the highest priority `🔺` or its scheduled date `⏳ YYYY-MM-DD` is today. A highest task with open children includes those children under it. A highest task with no open children, sitting under an open parent, is grouped under that parent. Statuses `x`, `e`, `-`, `l`, and `r` are not actions, so reminders and events stay in the vault.
+**Include parent tasks** and **Include child tasks** are both on by default. Parents adds open ancestors of a selected task. Children adds open descendants. Google Tasks only nests one level, so deeper tasks are placed directly under the top selected ancestor. Statuses `x`, `e`, `-`, `l`, and `r` are not actions, so reminders and events stay in the vault.
 
-Checking the task off in Google Tasks checks the vault line through the Tasks plugin, including its done date and recurrence. The Google task is then removed. Tasks that are no longer in today’s set are removed from the list on the next sync. **Sync Google Tasks** runs a sync immediately.
+**Task folders** limits the search. Several folders are separated by commas. Blank searches the whole vault. An example is `projects/active`.
 
-Several task blocks may name different lists. Each list is synced from the folders named on its blocks.
+Checking the task off in Google Tasks checks the vault line through the Tasks plugin, including its done date and recurrence. The Google task is then removed. Tasks that no longer match are removed from the list on the next sync. **Sync Google Tasks** runs a sync immediately.
+
+## Sync intervals
+
+Both intervals are in minutes.
+
+Google Calendar allows 600 requests a minute per user. The recommended calendar pull is **30** minutes. Anything under 5 is raised to 5.
+
+Google Tasks has a free courtesy limit of **50,000 queries per day** for the Cloud project. A task that is already in sync does not cost a query. A quiet sync asks only for tasks changed since last time, which is one query, and the list id is remembered so it is not looked up again. A new, edited, completed, or removed task costs one query when that happens, not on every sync. At the recommended **2** minutes that is about 700 queries a day. A smaller number still waits 2 minutes. Polling runs only while Obsidian is open.
 
 ## Settings
 
@@ -103,8 +110,12 @@ Several task blocks may name different lists. Each list is synced from the folde
 | Client ID, client secret | The desktop OAuth client from the Google Cloud project |
 | Google account | Connect or reconnect. Paste the failed `http://localhost` address to finish |
 | Timezone | IANA name used when calendar times are written |
-| Calendar pull | Minutes between pulls. Default 30 |
-| Task sync | Minutes between syncs. Default 5 |
+| Task list | Existing Google Tasks list. Default `Today` |
+| Task folders | Where to read tasks. Blank is the whole vault |
+| Highest priority, scheduled today, due today, tags | Which open tasks are selected. Highest priority starts on |
+| Include parent tasks, include child tasks | Extend the selection up or down the tree. Both start on |
+| Calendar pull | Minutes between pulls. Recommended 30, shortest 5 |
+| Task sync | Minutes between syncs. A quiet sync is one query. Recommended 2 |
 
 ## Commands
 
