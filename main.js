@@ -794,12 +794,15 @@ module.exports = class GoogleSyncPlugin extends Plugin {
     this.register(() => window.clearInterval(this.eventTimer));
     this.register(() => window.clearInterval(this.taskTimer));
     this.register(() => window.clearTimeout(this.changeTimer));
-    this.startup = window.setTimeout(() => {
-      this.enqueue(async () => {
-        await this.pullCalendar();
-        await this.syncTasks(true);
-      });
-    }, 3000);
+    this.app.workspace.onLayoutReady(() => {
+      this.startup = window.setTimeout(() => {
+        if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+        this.enqueue(async () => {
+          await this.pullCalendar();
+          await this.syncTasks(true);
+        });
+      }, 15000);
+    });
     this.register(() => window.clearTimeout(this.startup));
   }
 
