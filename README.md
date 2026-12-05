@@ -1,9 +1,9 @@
-# Google Sync
+# Google Periodic Sync
 
 > **Work in progress:** This plugin is still under active development. Behavior and settings may change between releases.
 
-Google Sync is an Obsidian plugin, and it has two components:
-1. A `google-sync` block in a periodic note can pulls the event for the specific day or week from Google Calendar.
+Google Periodic Sync is an Obsidian plugin, and it has two components:
+1. A `google-periodic-sync` block in a periodic note can pulls the event for the specific day or week from Google Calendar.
 2. Working with the Tasks plugin, it sends chosen tasks in Obsidian to Google Tasks for easier access everywhere, and the sync is two way, checked tasks in google task would have its state synced to Obsidian with polling rate defined by you. Which tasks to sync is chosen in settings. Task lines stay in [Obsidian Tasks](https://github.com/obsidian-tasks-group/obsidian-tasks) syntax. The plugin reads those lines and talks to Google Calendar and Google Tasks.
 
 The plugin runs on the desktop and on iPad.
@@ -23,10 +23,10 @@ Clone the plugin into the vault:
 
 ```bash
 mkdir -p "/path/to/vault/.obsidian/plugins"
-git clone https://github.com/PeihengLu/obsidian-google-sync.git "/path/to/vault/.obsidian/plugins/google-sync"
+git clone https://github.com/PeihengLu/obsidian-google-sync.git "/path/to/vault/.obsidian/plugins/google-periodic-sync"
 ```
 
-In Obsidian, turn on community plugins if they are off, then enable **Google Sync**. Reload Obsidian after each update.
+In Obsidian, turn on community plugins if they are off, then enable **Google Periodic Sync**. Reload Obsidian after each update.
 
 If an older calendar-and-tasks plugin is still enabled, turn it off first. Two plugins syncing the same Google Tasks list will fight over the same tasks.
 
@@ -48,7 +48,7 @@ The plugin signs in as you. Google requires an OAuth client that you create. The
 4. Open **APIs & Services → Credentials → Create credentials → OAuth client ID**.
    - Application type: **Desktop app**.
    - Copy the client ID and client secret.
-5. In Obsidian, open **Settings → Google Sync**. Paste the client ID and client secret.
+5. In Obsidian, open **Settings → Google Periodic Sync**. Paste the client ID and client secret.
 6. Set **Timezone** to the timezone of the calendar, for example `Europe/London`. A blank timezone uses the device.
 7. Click **Connect**. Google opens in the browser. After you allow access, the browser tries to open `http://localhost` and fails. Copy that full address, paste it into the dialog in Obsidian, and click **Finish**.
 
@@ -56,14 +56,14 @@ Connect works the same on the computer and on the iPad. The account is stored in
 
 ## Blocks
 
-Put a fenced block in the note. The language tag is `google-sync`. Each line is `key: value`.
+Put a fenced block in the note. The language tag is `google-periodic-sync` (`google-sync` is also accepted). Each line is `key: value`.
 
 ### Calendar
 
 In a daily note whose filename is `YYYY-MM-DD`:
 
 ````markdown
-```google-sync
+```google-periodic-sync
 calendar: day
 ```
 ````
@@ -71,7 +71,7 @@ calendar: day
 That renders the events for the note’s date. In a weekly note whose filename is `gggg-[W]ww`, such as `2026-W49`:
 
 ````markdown
-```google-sync
+```google-periodic-sync
 calendar: week
 ```
 ````
@@ -82,7 +82,7 @@ Events are shown as Tasks location lines: a checked, non-clickable `l` checkbox,
 
 ## Tasks
 
-Task sync is configured in **Settings → Google Sync**, not in a block. The plugin reads Tasks lines from the vault and sends the selected ones to an existing Google Tasks list. The default list name is **Today**.
+Task sync is configured in **Settings → Google Periodic Sync**, not in a block. The plugin reads Tasks lines from the vault and sends the selected ones to an existing Google Tasks list. The default list name is **Today**.
 
 A task is selected when it is an open Tasks action and it matches at least one enabled rule:
 

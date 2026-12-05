@@ -8,7 +8,7 @@ const GOOGLE_SCOPES = [
 ];
 const REDIRECT_URI = "http://localhost";
 const TOKEN_URI = "https://oauth2.googleapis.com/token";
-const BLOCK_RE = /```google-sync[^\n]*\r?\n([\s\S]*?)```/gi;
+const BLOCK_RE = /```google-(?:periodic-)?sync[^\n]*\r?\n([\s\S]*?)```/gi;
 
 let clockZone = "UTC";
 
@@ -769,6 +769,7 @@ module.exports = class GoogleSyncPlugin extends Plugin {
       await this.saveData(this.settings);
     };
     this.addSettingTab(new GoogleSyncSettingTab(this.app, this));
+    this.registerMarkdownCodeBlockProcessor("google-periodic-sync", (source, el, ctx) => this.renderBlock(source, el, ctx));
     this.registerMarkdownCodeBlockProcessor("google-sync", (source, el, ctx) => this.renderBlock(source, el, ctx));
     this.queue = Promise.resolve();
     this.registerEvent(this.app.vault.on("modify", (file) => this.onVaultChange(file)));
@@ -825,8 +826,8 @@ module.exports = class GoogleSyncPlugin extends Plugin {
     const message = err && err.message ? err.message : String(err);
     this.state.lastError = message;
     this.saveData(this.state);
-    new Notice(`Google sync: ${message}`);
-    console.error("Google sync", err);
+    new Notice(`Google Periodic Sync: ${message}`);
+    console.error("Google Periodic Sync", err);
   }
 
   zone() {
