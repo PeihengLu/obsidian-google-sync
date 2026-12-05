@@ -1,5 +1,7 @@
 # Google Sync
 
+> **Work in progress:** This plugin is still under active development. Behavior and settings may change between releases.
+
 Google Sync is an Obsidian plugin, and it has two components:
 1. A `google-sync` block in a periodic note can pulls the event for the specific day or week from Google Calendar.
 2. Working with the Tasks plugin, it sends chosen tasks in Obsidian to Google Tasks for easier access everywhere, and the sync is two way, checked tasks in google task would have its state synced to Obsidian with polling rate defined by you. Which tasks to sync is chosen in settings. Task lines stay in [Obsidian Tasks](https://github.com/obsidian-tasks-group/obsidian-tasks) syntax. The plugin reads those lines and talks to Google Calendar and Google Tasks.

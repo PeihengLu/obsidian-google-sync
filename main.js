@@ -590,6 +590,26 @@ function taskFingerprint(item) {
   return [item.title, item.notes, item.due || "", item.parentKey || ""].join("|");
 }
 
+function isOpenRemoteTask(task) {
+  return Boolean(task && task.id && task.status !== "completed" && !task.deleted && !task.hidden);
+}
+
+function remoteTaskSignature(title, notes, parentId) {
+  return [
+    String(title || "").trim(),
+    String(notes || "").trim(),
+    String(parentId || ""),
+  ].join("\0");
+}
+
+function desiredTaskSignature(item, parentId) {
+  return remoteTaskSignature(item.title || "(untitled)", item.notes || "", parentId || "");
+}
+
+function taskContentSignature(title, notes) {
+  return [String(title || "").trim(), String(notes || "").trim()].join("\0");
+}
+
 function lineRecord(lines, lineNo) {
   const raw = lines[lineNo - 1];
   if (typeof raw !== "string") return null;
@@ -772,6 +792,7 @@ module.exports = class GoogleSyncPlugin extends Plugin {
     this.restartTimers();
     this.register(() => window.clearInterval(this.eventTimer));
     this.register(() => window.clearInterval(this.taskTimer));
+    this.register(() => window.clearTimeout(this.changeTimer));
     this.startup = window.setTimeout(() => {
       this.enqueue(async () => {
         await this.pullCalendar();
@@ -779,6 +800,16 @@ module.exports = class GoogleSyncPlugin extends Plugin {
       });
     }, 3000);
     this.register(() => window.clearTimeout(this.startup));
+  }
+
+  async reloadData() {
+    const saved = await this.loadData();
+    if (!saved || typeof saved !== "object") return;
+    Object.assign(this.settings, saved);
+    if (!this.settings.lists || typeof this.settings.lists !== "object") this.settings.lists = {};
+    if (!this.settings.tasks || typeof this.settings.tasks !== "object") this.settings.tasks = {};
+    if (!this.settings.eventsByDay || typeof this.settings.eventsByDay !== "object") this.settings.eventsByDay = {};
+    accountToken = this.settings.googleToken || null;
   }
 
   enqueue(work) {
@@ -902,6 +933,7 @@ module.exports = class GoogleSyncPlugin extends Plugin {
 
   async pullCalendar() {
     try {
+      await this.reloadData();
       clockZone = this.zone();
       const today = londonToday();
       const past = Math.max(0, Number(this.settings.pastDays) || 0);
@@ -912,6 +944,7 @@ module.exports = class GoogleSyncPlugin extends Plugin {
         `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(CALENDAR_ID)}/events?singleEvents=true&orderBy=startTime&maxResults=250&timeMin=${encodeURIComponent(start)}&timeMax=${encodeURIComponent(end)}`
       );
       const rows = events.flatMap((event) => rowsFromGoogleEvent(event));
+      await this.reloadData();
       this.settings.eventsByDay = mergeRows(rows);
       await this.saveData(this.settings);
       this.refreshOpenNotes();
@@ -941,6 +974,12 @@ module.exports = class GoogleSyncPlugin extends Plugin {
     );
   }
 
+  async listOpenTasks(listId) {
+    return listAll(
+      `https://tasks.googleapis.com/tasks/v1/lists/${encodeURIComponent(listId)}/tasks?showCompleted=false&showHidden=false&maxResults=100`
+    );
+  }
+
   async ensureListId(title) {
     const cached = this.state.lists && this.state.lists[title];
     if (cached && Object.keys(this.state.lists).length === 1) return cached;
@@ -953,11 +992,14 @@ module.exports = class GoogleSyncPlugin extends Plugin {
     try {
       if (!force && this.lastTaskSync && Date.now() - this.lastTaskSync < this.taskIntervalMinutes() * 60 * 1000) return;
       if (!this.app.plugins.plugins["obsidian-tasks-plugin"]) throw new Error("The Tasks plugin is required.");
+      await this.reloadData();
       const selection = this.taskSelection();
       if (!selection.syncHighest && !selection.syncScheduled && !selection.syncDue && !selection.syncTags) return;
       clockZone = this.zone();
       const title = this.settings.taskList || "Today";
+      const prevListId = this.state.lists && this.state.lists[title];
       const listId = await this.ensureListId(title);
+      let dirty = prevListId !== listId;
       const folders = this.taskFolders();
       const nodes = [];
       for (const file of this.app.vault.getMarkdownFiles()) {
@@ -966,43 +1008,255 @@ module.exports = class GoogleSyncPlugin extends Plugin {
       }
       const today = londonToday();
       const desired = prefixDesired(buildDesired(nodes, today, selection), title);
-      this.settings.lastTaskCount = Object.keys(desired).length;
+      const desiredCount = Object.keys(desired).length;
+      if (this.settings.lastTaskCount !== desiredCount) {
+        this.settings.lastTaskCount = desiredCount;
+        dirty = true;
+      }
       const started = new Date().toISOString();
       this.lastTaskSync = Date.now();
       const known = this.state.tasks && Object.keys(this.state.tasks).length;
       const changed = known ? await this.listTasks(listId, this.settings.tasksUpdatedMin || "") : [];
+      if (changed.length) dirty = true;
       const byId = new Map();
       changed.forEach((task) => byId.set(task.id, task));
 
+      const completedGoogleIds = new Set();
       for (const [key, meta] of Object.entries({ ...this.state.tasks })) {
         if (!this.state.tasks[key]) continue;
         const remote = byId.get(meta.googleId);
-        if (!remote || remote.status !== "completed" || remote.deleted) continue;
-        await this.completeVaultTask(desired[key] || meta, today);
-        const related = Object.keys(this.state.tasks).filter((other) => other === key || this.state.tasks[other].parentKey === key);
-        for (const other of related) {
-          const gone = this.state.tasks[other];
-          await this.deleteGoogleTask(gone.listId, gone.googleId);
-          delete this.state.tasks[other];
-          delete desired[other];
-          byId.delete(gone.googleId);
+        if (!remote) continue;
+        if (remote.status === "completed") {
+          await this.completeVaultTask(desired[key] || meta, today);
+          const related = Object.keys(this.state.tasks).filter((other) => other === key || this.state.tasks[other].parentKey === key);
+          for (const other of related) {
+            const gone = this.state.tasks[other];
+            completedGoogleIds.add(gone.googleId);
+            if (!byId.get(gone.googleId)?.deleted) {
+              await this.deleteGoogleTask(gone.listId, gone.googleId);
+            }
+            delete this.state.tasks[other];
+            delete desired[other];
+            byId.delete(gone.googleId);
+          }
+          dirty = true;
+          continue;
+        }
+        if (remote.deleted) {
+          delete this.state.tasks[key];
+          dirty = true;
         }
       }
 
-      const parents = Object.values(desired).filter((item) => item.kind !== "otc");
-      const children = Object.values(desired).filter((item) => item.kind === "otc");
-      for (const item of parents) await this.upsertTask(item);
-      for (const item of children) await this.upsertTask(item);
+      const parents = Object.values(desired)
+        .filter((item) => item.kind !== "otc")
+        .sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+      const children = Object.values(desired)
+        .filter((item) => item.kind === "otc")
+        .sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
 
+      const knownIds = new Set();
+      let hasDuplicateMapping = false;
+      for (const meta of Object.values(this.state.tasks)) {
+        if (!meta || !meta.googleId || meta.listId !== listId) continue;
+        if (knownIds.has(meta.googleId)) hasDuplicateMapping = true;
+        knownIds.add(meta.googleId);
+      }
+      const hasUnmappedDesired = Object.values(desired).some((item) => {
+        const stored = this.state.tasks[item.key];
+        return !stored || !stored.googleId || stored.listId !== listId || stored.parentKey !== (item.parentKey || null);
+      });
+      const hasUnknownOpenRemote = changed.some((task) => isOpenRemoteTask(task) && !knownIds.has(task.id));
+      const shouldReconcile = Boolean(
+        force || (Object.keys(desired).length > 0 && (hasUnmappedDesired || hasUnknownOpenRemote || hasDuplicateMapping))
+      );
+
+      let openTasks = null;
+      let openById = null;
+      const claimedIds = new Set();
+      const deletedDuplicateIds = new Set();
+
+      if (shouldReconcile) {
+        openTasks = (await this.listOpenTasks(listId))
+          .filter((task) => isOpenRemoteTask(task) && !completedGoogleIds.has(task.id))
+          .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+        openById = new Map(openTasks.map((task) => [task.id, task]));
+      }
+
+      if (openTasks) {
+        const desiredParentSigs = new Set();
+        for (const item of parents) {
+          const sig = desiredTaskSignature(item, "");
+          desiredParentSigs.add(sig);
+          const candidate = openTasks.find(
+            (task) =>
+              !claimedIds.has(task.id) &&
+              !task.parent &&
+              remoteTaskSignature(task.title, task.notes, "") === sig
+          );
+          if (candidate) {
+            claimedIds.add(candidate.id);
+            const fp = taskFingerprint(item);
+            const stored = this.state.tasks[item.key];
+            if (!stored || stored.googleId !== candidate.id || stored.listId !== listId || stored.fingerprint !== fp) {
+              this.state.tasks[item.key] = this.remember(item, candidate.id, listId, fp);
+              dirty = true;
+            }
+          } else {
+            const stored = this.state.tasks[item.key];
+            if (stored && stored.listId === listId && stored.parentKey === null) {
+              const existing = openById.get(stored.googleId);
+              if (existing && !existing.parent && !claimedIds.has(existing.id)) {
+                claimedIds.add(existing.id);
+              } else {
+                delete this.state.tasks[item.key];
+                dirty = true;
+              }
+            }
+          }
+        }
+
+        const dupParents = openTasks.filter(
+          (task) =>
+            !task.parent &&
+            !claimedIds.has(task.id) &&
+            desiredParentSigs.has(remoteTaskSignature(task.title, task.notes, ""))
+        );
+        for (const dup of dupParents) {
+          const dupChildren = openTasks.filter((task) => task.parent === dup.id && !claimedIds.has(task.id));
+          for (const child of dupChildren) {
+            await this.deleteGoogleTask(listId, child.id);
+            deletedDuplicateIds.add(child.id);
+          }
+          await this.deleteGoogleTask(listId, dup.id);
+          deletedDuplicateIds.add(dup.id);
+          dirty = true;
+        }
+        if (deletedDuplicateIds.size) {
+          openTasks = openTasks.filter((task) => !deletedDuplicateIds.has(task.id));
+          openById = new Map(openTasks.map((task) => [task.id, task]));
+        }
+      }
+
+      for (const item of parents) {
+        if (await this.upsertTask(item)) dirty = true;
+      }
+
+      if (openTasks) {
+        const desiredChildSigs = new Set();
+        for (const item of children) {
+          const parentId = item.parentKey ? this.state.tasks[item.parentKey]?.googleId || "" : "";
+          const sig = desiredTaskSignature(item, parentId);
+          desiredChildSigs.add(sig);
+          const candidate = openTasks.find(
+            (task) =>
+              !claimedIds.has(task.id) &&
+              (task.parent || "") === parentId &&
+              remoteTaskSignature(task.title, task.notes, task.parent || "") === sig
+          );
+          if (candidate) {
+            claimedIds.add(candidate.id);
+            const fp = taskFingerprint(item);
+            const stored = this.state.tasks[item.key];
+            if (!stored || stored.googleId !== candidate.id || stored.listId !== listId || stored.fingerprint !== fp) {
+              this.state.tasks[item.key] = this.remember(item, candidate.id, listId, fp);
+              dirty = true;
+            }
+          } else {
+            const stored = this.state.tasks[item.key];
+            if (stored && stored.listId === listId && stored.parentKey === (item.parentKey || null)) {
+              const existing = openById.get(stored.googleId);
+              if (existing && (existing.parent || "") === parentId && !claimedIds.has(existing.id)) {
+                claimedIds.add(existing.id);
+              } else {
+                delete this.state.tasks[item.key];
+                dirty = true;
+              }
+            }
+          }
+        }
+
+        const dupChildren = openTasks.filter(
+          (task) =>
+            Boolean(task.parent) &&
+            !claimedIds.has(task.id) &&
+            desiredChildSigs.has(remoteTaskSignature(task.title, task.notes, task.parent))
+        );
+        for (const dup of dupChildren) {
+          await this.deleteGoogleTask(listId, dup.id);
+          deletedDuplicateIds.add(dup.id);
+          dirty = true;
+        }
+      }
+
+      for (const item of children) {
+        if (await this.upsertTask(item)) dirty = true;
+      }
+
+      const activeGoogleIds = new Set();
+      for (const key of Object.keys(desired)) {
+        const meta = this.state.tasks[key];
+        if (meta && meta.googleId) {
+          activeGoogleIds.add(meta.googleId);
+          claimedIds.add(meta.googleId);
+        }
+      }
+
+      if (openTasks) {
+        const desiredContentSigs = new Set(
+          Object.values(desired).map((item) => taskContentSignature(item.title || "(untitled)", item.notes || ""))
+        );
+        const remaining = () => openTasks.filter((task) => !deletedDuplicateIds.has(task.id));
+        const deleteSubtree = async (task) => {
+          const kids = remaining().filter((other) => other.parent === task.id && !claimedIds.has(other.id));
+          for (const kid of kids) {
+            await this.deleteGoogleTask(listId, kid.id);
+            deletedDuplicateIds.add(kid.id);
+          }
+          await this.deleteGoogleTask(listId, task.id);
+          deletedDuplicateIds.add(task.id);
+          dirty = true;
+        };
+
+        // Remove unclaimed copies of desired tasks even if they have a mismatched/old parent
+        for (const task of remaining()) {
+          if (deletedDuplicateIds.has(task.id) || claimedIds.has(task.id)) continue;
+          if (!String(task.notes || "").trim()) continue;
+          if (desiredContentSigs.has(taskContentSignature(task.title, task.notes))) {
+            await deleteSubtree(task);
+          }
+        }
+
+        // Collapse residual duplicate copies of non-desired synced tasks (keeping the first copy)
+        for (const isChildPass of [false, true]) {
+          const seen = new Set();
+          for (const task of remaining()) {
+            if (deletedDuplicateIds.has(task.id) || claimedIds.has(task.id)) continue;
+            if (Boolean(task.parent) !== isChildPass) continue;
+            if (!String(task.notes || "").trim()) continue;
+            const sig = remoteTaskSignature(task.title, task.notes, task.parent || "");
+            if (seen.has(sig)) {
+              await deleteSubtree(task);
+            } else {
+              seen.add(sig);
+            }
+          }
+        }
+      }
       const stale = Object.keys(this.state.tasks).filter((key) => !desired[key]);
       stale.sort((a, b) => (this.state.tasks[a].parentKey ? -1 : 1));
       for (const key of stale) {
         const meta = this.state.tasks[key];
-        await this.deleteGoogleTask(meta.listId, meta.googleId);
+        if (meta && meta.googleId && !activeGoogleIds.has(meta.googleId) && !deletedDuplicateIds.has(meta.googleId)) {
+          await this.deleteGoogleTask(meta.listId, meta.googleId);
+        }
         delete this.state.tasks[key];
+        dirty = true;
       }
-      this.settings.tasksUpdatedMin = started;
-      await this.saveData(this.state);
+      if (dirty || !this.settings.tasksUpdatedMin) {
+        this.settings.tasksUpdatedMin = started;
+        await this.saveData(this.state);
+      }
       this.restartTimers();
     } catch (err) {
       this.fail(err);
@@ -1016,13 +1270,26 @@ module.exports = class GoogleSyncPlugin extends Plugin {
     await this.app.vault.process(file, (data) => {
       if (typeof toggle === "function") {
         const newline = data.includes("\r\n") ? "\r\n" : "\n";
+        const ended = /\n$/.test(data);
         const lines = data.split(/\r?\n/);
-        const current = lines[item.line - 1];
+        if (ended && lines.length && lines[lines.length - 1] === "") lines.pop();
+        let lineNo = item.line;
+        let record = lineRecord(lines, lineNo);
+        const titleOk = record && (!item.title || cleanTitle(record.body) === item.title);
+        const statusOk = record && !DONE_STATUS.has(record.status) && (item.expectStatus == null || record.status === item.expectStatus);
+        if (!titleOk || !statusOk) {
+          const found = item.title ? findTaskLine(lines, item.title, item.expectStatus) : 0;
+          record = found ? lineRecord(lines, found) : null;
+          lineNo = found;
+        }
+        if (!record || DONE_STATUS.has(record.status)) return data;
+        if (item.expectStatus != null && record.status !== item.expectStatus) return data;
+        const current = lines[lineNo - 1];
         if (typeof current === "string") {
           const replacement = toggle(current, item.path);
           if (replacement && replacement !== current) {
-            lines.splice(item.line - 1, 1, ...replacement.split(/\r?\n/));
-            return lines.join(newline);
+            lines.splice(lineNo - 1, 1, ...replacement.split(/\r?\n/));
+            return lines.join(newline) + (ended ? newline : "");
           }
         }
       }
@@ -1042,17 +1309,19 @@ module.exports = class GoogleSyncPlugin extends Plugin {
       status: "needsAction",
     };
     if (item.due) body.due = `${item.due}T00:00:00.000Z`;
+    let changed = false;
     if (current && current.parentKey !== (item.parentKey || null)) {
       await this.deleteGoogleTask(current.listId, current.googleId);
       delete this.state.tasks[item.key];
+      changed = true;
     }
     const stored = this.state.tasks[item.key];
-    if (stored && stored.fingerprint === fingerprint && stored.listId === listId) return;
+    if (stored && stored.fingerprint === fingerprint && stored.listId === listId) return changed;
     if (stored && stored.googleId) {
       let updated;
       try {
         updated = await google(
-        `https://tasks.googleapis.com/tasks/v1/lists/${encodeURIComponent(listId)}/tasks/${encodeURIComponent(current.googleId)}`,
+          `https://tasks.googleapis.com/tasks/v1/lists/${encodeURIComponent(listId)}/tasks/${encodeURIComponent(stored.googleId)}`,
           { method: "PATCH", body }
         );
       } catch (err) {
@@ -1061,7 +1330,7 @@ module.exports = class GoogleSyncPlugin extends Plugin {
       }
       if (updated) {
         this.state.tasks[item.key] = this.remember(item, updated.json.id, listId, fingerprint);
-        return;
+        return true;
       }
     }
     const parentQuery = parentId ? `?parent=${encodeURIComponent(parentId)}` : "";
@@ -1070,6 +1339,7 @@ module.exports = class GoogleSyncPlugin extends Plugin {
       { method: "POST", body }
     );
     this.state.tasks[item.key] = this.remember(item, created.json.id, listId, fingerprint);
+    return true;
   }
 
   remember(item, googleId, listId, fingerprint) {
