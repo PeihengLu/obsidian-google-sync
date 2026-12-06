@@ -746,6 +746,7 @@ module.exports = class GoogleSyncPlugin extends Plugin {
         eventsByDay: {},
         timezone: "",
         calendarMinutes: CALENDAR_RECOMMENDED_MINUTES,
+        enableTaskSync: true,
         taskMinutes: 2,
         taskList: "Today",
         taskFolders: "",
@@ -783,7 +784,13 @@ module.exports = class GoogleSyncPlugin extends Plugin {
     this.addCommand({
       id: "sync-google-tasks",
       name: "Sync Google Tasks",
-      callback: () => this.enqueue(() => this.syncTasks(true)),
+      callback: () => {
+        if (!this.taskSyncEnabled()) {
+          new Notice("Google Periodic Sync: Task sync is disabled in settings.");
+          return;
+        }
+        this.enqueue(() => this.syncTasks(true));
+      },
     });
     this.addCommand({
       id: "reconnect-google",
@@ -799,7 +806,7 @@ module.exports = class GoogleSyncPlugin extends Plugin {
         if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
         this.enqueue(async () => {
           await this.pullCalendar();
-          await this.syncTasks(true);
+          if (this.taskSyncEnabled()) await this.syncTasks(true);
         });
       }, 15000);
     });
@@ -841,6 +848,10 @@ module.exports = class GoogleSyncPlugin extends Plugin {
     return this.settings[key] === undefined ? fallback : Boolean(this.settings[key]);
   }
 
+  taskSyncEnabled() {
+    return this.flag("enableTaskSync", true);
+  }
+
   taskSelection() {
     return {
       syncHighest: this.flag("syncHighest", true),
@@ -873,10 +884,16 @@ module.exports = class GoogleSyncPlugin extends Plugin {
   restartTimers() {
     if (this.eventTimer) window.clearInterval(this.eventTimer);
     if (this.taskTimer) window.clearInterval(this.taskTimer);
+    this.taskTimer = null;
     const calendarMinutes = this.calendarIntervalMinutes();
-    const taskMinutes = this.taskIntervalMinutes();
     this.eventTimer = window.setInterval(() => this.enqueue(() => this.pullCalendar()), calendarMinutes * 60 * 1000);
-    this.taskTimer = window.setInterval(() => this.enqueue(() => this.syncTasks()), taskMinutes * 60 * 1000);
+    if (this.taskSyncEnabled()) {
+      const taskMinutes = this.taskIntervalMinutes();
+      this.taskTimer = window.setInterval(() => this.enqueue(() => this.syncTasks()), taskMinutes * 60 * 1000);
+    } else if (this.changeTimer) {
+      window.clearTimeout(this.changeTimer);
+      this.changeTimer = null;
+    }
   }
 
   async renderBlock(source, el, ctx) {
@@ -920,6 +937,7 @@ module.exports = class GoogleSyncPlugin extends Plugin {
   }
 
   onVaultChange(file) {
+    if (!this.taskSyncEnabled()) return;
     if (!(file instanceof TFile) || file.extension !== "md") return;
     const folders = this.taskFolders();
     if (folders.length && !fileInFolders(file.path, folders)) return;
@@ -995,8 +1013,9 @@ module.exports = class GoogleSyncPlugin extends Plugin {
   async syncTasks(force) {
     try {
       if (!force && this.lastTaskSync && Date.now() - this.lastTaskSync < this.taskIntervalMinutes() * 60 * 1000) return;
-      if (!this.app.plugins.plugins["obsidian-tasks-plugin"]) throw new Error("The Tasks plugin is required.");
       await this.reloadData();
+      if (!this.taskSyncEnabled()) return;
+      if (!this.app.plugins.plugins["obsidian-tasks-plugin"]) throw new Error("The Tasks plugin is required.");
       const selection = this.taskSelection();
       if (!selection.syncHighest && !selection.syncScheduled && !selection.syncDue && !selection.syncTags) return;
       clockZone = this.zone();
@@ -1443,6 +1462,28 @@ class GoogleSyncSettingTab extends PluginSettingTab {
         })
       );
     new Setting(containerEl)
+      .setName("Calendar pull")
+      .setDesc(`Minutes between pulls. ${CALENDAR_RECOMMENDED_MINUTES} is the recommended interval. Google Calendar allows 600 requests a minute per user, and values under ${CALENDAR_MIN_MINUTES} are raised to ${CALENDAR_MIN_MINUTES}.`)
+      .addText((text) =>
+        text.setValue(String(this.plugin.settings.calendarMinutes || CALENDAR_RECOMMENDED_MINUTES)).onChange(async (value) => {
+          this.plugin.settings.calendarMinutes = Number(value) || CALENDAR_RECOMMENDED_MINUTES;
+          await this.plugin.saveData(this.plugin.settings);
+          this.plugin.restartTimers();
+        })
+      );
+    new Setting(containerEl)
+      .setName("Enable task sync")
+      .setDesc("Sync selected Obsidian Tasks lines with Google Tasks. Turn off to use Google Calendar only.")
+      .addToggle((toggle) =>
+        toggle.setValue(this.plugin.taskSyncEnabled()).onChange(async (value) => {
+          this.plugin.settings.enableTaskSync = value;
+          await this.plugin.saveData(this.plugin.settings);
+          this.plugin.restartTimers();
+          this.display();
+        })
+      );
+    if (!this.plugin.taskSyncEnabled()) return;
+    new Setting(containerEl)
       .setName("Task list")
       .setDesc("Existing Google Tasks list that receives the selected tasks.")
       .addText((text) =>
@@ -1475,16 +1516,6 @@ class GoogleSyncSettingTab extends PluginSettingTab {
       );
     this.addFlag("Include parent tasks", "Also sync open ancestors of a selected task.", "includeParents", true);
     this.addFlag("Include child tasks", "Also sync open descendants of a selected task.", "includeChildren", true);
-    new Setting(containerEl)
-      .setName("Calendar pull")
-      .setDesc(`Minutes between pulls. ${CALENDAR_RECOMMENDED_MINUTES} is the recommended interval. Google Calendar allows 600 requests a minute per user, and values under ${CALENDAR_MIN_MINUTES} are raised to ${CALENDAR_MIN_MINUTES}.`)
-      .addText((text) =>
-        text.setValue(String(this.plugin.settings.calendarMinutes || CALENDAR_RECOMMENDED_MINUTES)).onChange(async (value) => {
-          this.plugin.settings.calendarMinutes = Number(value) || CALENDAR_RECOMMENDED_MINUTES;
-          await this.plugin.saveData(this.plugin.settings);
-          this.plugin.restartTimers();
-        })
-      );
     const taskFloor = recommendedTaskMinutes();
     new Setting(containerEl)
       .setName("Task sync")

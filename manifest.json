@@ -1,7 +1,7 @@
 {
   "id": "google-periodic-sync",
   "name": "Google Periodic Sync",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "minAppVersion": "1.5.0",
   "description": "Renders Google Calendar in periodic notes and syncs Tasks-plugin lines with Google Tasks.",
   "isDesktopOnly": false,

@@ -11,7 +11,7 @@ The plugin runs on the desktop and on iPad.
 ## Requirements
 
 - Obsidian 1.5 or newer
-- The Tasks plugin
+- The Tasks plugin (only required when **Enable task sync** is on)
 - A Google account
 - Periodic Notes, if you want daily and weekly notes to carry the blocks. The blocks also work in any other note.
 
@@ -114,11 +114,12 @@ Google Tasks has a free courtesy limit of **50,000 queries per day** for the Clo
 | Client ID, client secret | The desktop OAuth client from the Google Cloud project |
 | Google account | Connect or reconnect. Paste the failed `http://localhost` address to finish |
 | Timezone | IANA name used when calendar times are written |
+| Calendar pull | Minutes between pulls. Recommended 30, shortest 5 |
+| Enable task sync | Turn off to use Google Calendar only and disable all Google Tasks syncing |
 | Task list | Existing Google Tasks list. Default `Today` |
 | Task folders | Where to read tasks. Blank is the whole vault |
 | Highest priority, scheduled today, due today, tags | Which open tasks are selected. Highest priority starts on |
 | Include parent tasks, include child tasks | Extend the selection up or down the tree. Both start on |
-| Calendar pull | Minutes between pulls. Recommended 30, shortest 5 |
 | Task sync | Minutes between syncs. A quiet sync is one query. Recommended 2 |
 
 ## Commands
